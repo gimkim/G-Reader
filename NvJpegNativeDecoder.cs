@@ -534,6 +534,7 @@ internal static unsafe class NvJpegNativeDecoder
         private readonly NppStreamContext? _nppContext;
         private readonly IntPtr _encoderState;
         private readonly IntPtr _encoderParams;
+        private ProgressiveDecoder? _progressiveDecoder;
         private IntPtr _inputHost;
         private int _inputCapacity;
         private IntPtr _decodedDevice;
@@ -643,8 +644,7 @@ internal static unsafe class NvJpegNativeDecoder
                 Pitch0 = (nuint)sourcePitch
             };
             cancellationToken.ThrowIfCancellationRequested();
-            if (_api.NvJpegDecode(_nvJpegHandle, _stateHandle, (byte*)_inputHost,
-                    (nuint)encodedLength, NvJpegOutputBgri, ref destination, _stream) != 0)
+            if (!DecodeBgr(encodedLength, ref destination))
                 return false;
 
             var transferDevice = _decodedDevice;
@@ -857,8 +857,7 @@ internal static unsafe class NvJpegNativeDecoder
                 Pitch0 = (nuint)sourcePitch
             };
             cancellationToken.ThrowIfCancellationRequested();
-            if (_api.NvJpegDecode(_nvJpegHandle, _stateHandle, (byte*)_inputHost,
-                    (nuint)encodedLength, NvJpegOutputBgri, ref destination, _stream) != 0)
+            if (!DecodeBgr(encodedLength, ref destination))
                 return false;
 
             var bgrPitch = checked(resizedTarget.Width * 3);
@@ -983,8 +982,7 @@ internal static unsafe class NvJpegNativeDecoder
                         (nuint)checked((long)pitch * height)) != 0 || device == IntPtr.Zero)
                     return false;
                 var decoded = new NvJpegImage { Channel0 = device, Pitch0 = (nuint)pitch };
-                if (_api.NvJpegDecode(_nvJpegHandle, _stateHandle, (byte*)_inputHost,
-                        (nuint)encodedLength, NvJpegOutputBgri, ref decoded, _stream) != 0 ||
+                if (!DecodeBgr(encodedLength, ref decoded) ||
                     _api.CudaStreamSynchronize(_stream) != 0)
                 { _api.CudaFree(device); return false; }
                 zoomSource = AddOrAcquireZoomSource(
@@ -1137,6 +1135,27 @@ internal static unsafe class NvJpegNativeDecoder
                     crop.Height, crop.Width),
                 _ => crop
             };
+
+        private bool DecodeBgr(int length, ref NvJpegImage destination)
+        {
+            var input = new ReadOnlySpan<byte>((void*)_inputHost, length);
+            if (!IsProgressiveJpeg(input))
+                return _api.NvJpegDecode(_nvJpegHandle, _stateHandle, (byte*)_inputHost,
+                    (nuint)length, NvJpegOutputBgri, ref destination, _stream) == 0;
+
+            // The legacy API silently corrupts some progressive scans. Select
+            // the GPU hybrid backend explicitly through the decoupled API.
+            if (_api.Progressive is not { } api) return false;
+            _progressiveDecoder ??= api.CreateDecoder(_nvJpegHandle);
+            if (_progressiveDecoder is not { } decoder) return false;
+            if (decoder.Decode((byte*)_inputHost, (nuint)length, ref destination, _stream))
+                return true;
+
+            // A failed transfer or device phase may have queued work. Drain
+            // it before the pooled worker reuses its input and decode buffers.
+            _api.CudaStreamSynchronize(_stream);
+            return false;
+        }
 
         private int ReadIntoPinnedBuffer(PageEntry page, CancellationToken cancellationToken)
         {
@@ -1353,6 +1372,115 @@ internal static unsafe class NvJpegNativeDecoder
         public int Reserved;
     }
 
+    private static bool IsProgressiveJpeg(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 4 || data[0] != 0xff || data[1] != 0xd8) return false;
+        var offset = 2;
+        while (offset < data.Length && data[offset++] == 0xff)
+        {
+            while (offset < data.Length && data[offset] == 0xff) offset++;
+            if (offset == data.Length) break;
+            var marker = data[offset++];
+            if (marker is 0xc2 or 0xca) return true; // Progressive SOF, Huffman or arithmetic.
+            if (marker is 0xda or 0xd9 || data.Length - offset < 2) break;
+            if (marker == 0x01) continue; // TEM has no length.
+            var length = (data[offset] << 8) | data[offset + 1];
+            if (length < 2 || length > data.Length - offset) break;
+            offset += length;
+        }
+        return false;
+    }
+
+    private sealed class ProgressiveDecoder(
+        ProgressiveApi api, IntPtr handle, IntPtr decoder, IntPtr state, IntPtr jpegStream,
+        IntPtr parameters)
+    {
+        // Each worker keeps these handles for its lifetime. The decode state
+        // borrows the attached buffers and never shares them with other workers.
+        public bool Decode(byte* data, nuint length, ref NvJpegImage destination, IntPtr stream) =>
+            api.Parse(handle, data, length, 0, 0, jpegStream) == 0 &&
+            api.DecodeHost(handle, decoder, state, parameters, jpegStream) == 0 &&
+            api.Transfer(handle, decoder, state, jpegStream, stream) == 0 &&
+            api.DecodeDevice(handle, decoder, state, ref destination, stream) == 0;
+    }
+
+    private sealed class ProgressiveApi(IntPtr library)
+    {
+        private const int GpuHybridBackend = 2;
+        private readonly CreateWithMode _createDecoder = Api.Get<CreateWithMode>(library, "nvjpegDecoderCreate");
+        private readonly CreateWithHandle _createState = Api.Get<CreateWithHandle>(library, "nvjpegDecoderStateCreate");
+        private readonly NvJpegJpegStateCreateDelegate _createStream = Api.Get<NvJpegJpegStateCreateDelegate>(library, "nvjpegJpegStreamCreate");
+        private readonly NvJpegJpegStateCreateDelegate _createParams = Api.Get<NvJpegJpegStateCreateDelegate>(library, "nvjpegDecodeParamsCreate");
+        private readonly CreateWithHandle _createPinned = Api.Get<CreateWithHandle>(library, "nvjpegBufferPinnedCreate");
+        private readonly CreateWithHandle _createDevice = Api.Get<CreateWithHandle>(library, "nvjpegBufferDeviceCreate");
+        private readonly SelectFormat _setFormat = Api.Get<SelectFormat>(library, "nvjpegDecodeParamsSetOutputFormat");
+        private readonly AttachBuffer _attachPinned = Api.Get<AttachBuffer>(library, "nvjpegStateAttachPinnedBuffer");
+        private readonly AttachBuffer _attachDevice = Api.Get<AttachBuffer>(library, "nvjpegStateAttachDeviceBuffer");
+        private readonly NvJpegJpegStateDestroyDelegate _destroyDecoder = Api.Get<NvJpegJpegStateDestroyDelegate>(library, "nvjpegDecoderDestroy");
+        private readonly NvJpegJpegStateDestroyDelegate _destroyState = Api.Get<NvJpegJpegStateDestroyDelegate>(library, "nvjpegJpegStateDestroy");
+        private readonly NvJpegJpegStateDestroyDelegate _destroyStream = Api.Get<NvJpegJpegStateDestroyDelegate>(library, "nvjpegJpegStreamDestroy");
+        private readonly NvJpegJpegStateDestroyDelegate _destroyParams = Api.Get<NvJpegJpegStateDestroyDelegate>(library, "nvjpegDecodeParamsDestroy");
+        private readonly NvJpegJpegStateDestroyDelegate _destroyPinned = Api.Get<NvJpegJpegStateDestroyDelegate>(library, "nvjpegBufferPinnedDestroy");
+        private readonly NvJpegJpegStateDestroyDelegate _destroyDevice = Api.Get<NvJpegJpegStateDestroyDelegate>(library, "nvjpegBufferDeviceDestroy");
+        public ParseStream Parse { get; } = Api.Get<ParseStream>(library, "nvjpegJpegStreamParse");
+        public DecodePhase DecodeHost { get; } = Api.Get<DecodePhase>(library, "nvjpegDecodeJpegHost");
+        public DecodePhase Transfer { get; } = Api.Get<DecodePhase>(library, "nvjpegDecodeJpegTransferToDevice");
+        public DevicePhase DecodeDevice { get; } = Api.Get<DevicePhase>(library, "nvjpegDecodeJpegDevice");
+
+        public static ProgressiveApi? TryLoad(IntPtr library)
+        {
+            try { return new ProgressiveApi(library); }
+            catch (EntryPointNotFoundException) { return null; }
+        }
+
+        public ProgressiveDecoder? CreateDecoder(IntPtr handle)
+        {
+            IntPtr decoder = default, state = default, stream = default, parameters = default,
+                pinned = default, device = default;
+            var ready = false;
+            try
+            {
+                ready = _createDecoder(handle, GpuHybridBackend, out decoder) == 0 &&
+                    _createState(handle, decoder, out state) == 0 &&
+                    _createStream(handle, out stream) == 0 &&
+                    _createParams(handle, out parameters) == 0 &&
+                    _setFormat(parameters, NvJpegOutputBgri) == 0 &&
+                    _createPinned(handle, IntPtr.Zero, out pinned) == 0 &&
+                    _createDevice(handle, IntPtr.Zero, out device) == 0 &&
+                    _attachPinned(state, pinned) == 0 &&
+                    _attachDevice(state, device) == 0;
+                return ready ? new ProgressiveDecoder(this, handle, decoder, state, stream, parameters) : null;
+            }
+            finally
+            {
+                if (!ready)
+                {
+                    if (state != IntPtr.Zero) _destroyState(state);
+                    if (device != IntPtr.Zero) _destroyDevice(device);
+                    if (pinned != IntPtr.Zero) _destroyPinned(pinned);
+                    if (parameters != IntPtr.Zero) _destroyParams(parameters);
+                    if (stream != IntPtr.Zero) _destroyStream(stream);
+                    if (decoder != IntPtr.Zero) _destroyDecoder(decoder);
+                }
+            }
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int CreateWithMode(IntPtr handle, int mode, out IntPtr resource);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int CreateWithHandle(IntPtr handle, IntPtr dependency, out IntPtr resource);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int SelectFormat(IntPtr parameters, int format);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int AttachBuffer(IntPtr state, IntPtr buffer);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int ParseStream(IntPtr handle, byte* data, nuint length, int metadata, int saveStream, IntPtr jpegStream);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int DecodePhase(IntPtr handle, IntPtr decoder, IntPtr state, IntPtr first, IntPtr second);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int DevicePhase(IntPtr handle, IntPtr decoder, IntPtr state, ref NvJpegImage destination, IntPtr stream);
+    }
+
     private sealed class Api
     {
         public required NvJpegCreateSimpleDelegate NvJpegCreateSimple { get; init; }
@@ -1360,6 +1488,7 @@ internal static unsafe class NvJpegNativeDecoder
         public required NvJpegJpegStateDestroyDelegate NvJpegJpegStateDestroy { get; init; }
         public required NvJpegGetImageInfoDelegate NvJpegGetImageInfo { get; init; }
         public required NvJpegDecodeDelegate NvJpegDecode { get; init; }
+        public ProgressiveApi? Progressive { get; init; }
         public required CudaFreeDelegate CudaFree { get; init; }
         public required CudaMallocDelegate CudaMalloc { get; init; }
         public required CudaMallocHostDelegate CudaMallocHost { get; init; }
@@ -1452,6 +1581,7 @@ internal static unsafe class NvJpegNativeDecoder
                         NvJpegJpegStateDestroy = Get<NvJpegJpegStateDestroyDelegate>(nvjpeg, "nvjpegJpegStateDestroy"),
                         NvJpegGetImageInfo = Get<NvJpegGetImageInfoDelegate>(nvjpeg, "nvjpegGetImageInfo"),
                         NvJpegDecode = Get<NvJpegDecodeDelegate>(nvjpeg, "nvjpegDecode"),
+                        Progressive = ProgressiveApi.TryLoad(nvjpeg),
                         CudaFree = Get<CudaFreeDelegate>(cudart, "cudaFree"),
                         CudaMalloc = Get<CudaMallocDelegate>(cudart, "cudaMalloc"),
                         CudaMallocHost = Get<CudaMallocHostDelegate>(cudart, "cudaMallocHost"),
@@ -1528,7 +1658,7 @@ internal static unsafe class NvJpegNativeDecoder
             return IntPtr.Zero;
         }
 
-        private static T Get<T>(IntPtr library, string name) where T : Delegate =>
+        public static T Get<T>(IntPtr library, string name) where T : Delegate =>
             Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(library, name));
 
         private static T? TryGet<T>(IntPtr library, string name) where T : Delegate

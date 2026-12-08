@@ -523,15 +523,15 @@ internal static class PersistentPreviewCache
         {
             var source = book.GetCacheSourceIdentity(pageIndex);
             // Alpha-capable formats use a lossless PNG cache so transparency is
-            // not flattened by the JPEG encoder. Retire image previews that may
-            // have baked in the old DPI-dependent, cropped bitmap conversion.
-            // PDF renderers already produce pixel-normalized surfaces, so their
-            // existing entries (including page-remap sources) remain valid.
+            // not flattened by the JPEG encoder. Regenerate JPEG page previews
+            // that may contain pixels from the old progressive nvJPEG decoder.
             var preserveAlpha = SupportsTransparency(source.PageName);
             var pdfEngineIdentity = GetPdfEngineIdentity(source.SourcePath);
             var revision = pdfEngineIdentity >= 0
                 ? "greader-preview-v3-color"
-                : "greader-preview-v5-pixel-geometry";
+                : Path.GetExtension(source.PageName).ToLowerInvariant() is ".jpg" or ".jpeg"
+                    ? "greader-preview-v6-progressive-jpeg"
+                    : "greader-preview-v5-pixel-geometry";
             var identity = string.Join('\n', revision, kind,
                 source.SourcePath, source.PageName, source.Length, source.ModifiedTicks,
                 normalizedRotation, widthBucket, heightBucket, normalizedQuality,
@@ -561,7 +561,7 @@ internal static class PersistentPreviewCache
         var pdfEngineIdentity = GetPdfEngineIdentity(sourcePath);
         var revision = pdfEngineIdentity >= 0
             ? "greader-browse-preview-v10-front-first"
-            : "greader-browse-preview-v11-pixel-geometry";
+            : "greader-browse-preview-v12-progressive-jpeg";
         var identity = string.Join('\n', revision,
             fastPreview ? "fast" : "full", sourcePath,
             source.Length, source.ModifiedTicks, widthBucket, heightBucket,
